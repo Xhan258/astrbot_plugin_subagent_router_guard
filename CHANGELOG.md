@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.4.0
+
+- 合并独立插件 `astrbot_plugin_empty_reply_repair` 的全部有效能力：新增 `general_empty_reply_repair`（通用主代理空回复补生成），与 `empty_reply_repair`（转交子任务场景）独立开关、共用一套补生成机制，同一空回复只补生成一次、只发一次模型请求。
+- 新增 `empty_reply_repair_timeout`（10–300 秒，默认 120），两种范围共用。
+- 补生成失败兜底按范围区分文案；依旧不携带工具、失败不重试、不覆盖已有回复、不把后台任务结果重新注入会话。
+- 旧插件可停用（其配置 `enable`/`repair_timeout` 分别对应 `general_empty_reply_repair` 与 `empty_reply_repair_timeout`）。`empty_reply_repair` 的语义与 0.3.0 完全一致，升级无需迁移。
+
 ## 0.3.0
 
 - 集成空回复修复（`empty_reply_repair`，默认关闭）：本轮已委派后台子代理任务、主代理结束却没有任何可见输出时，补生成一次确认回复，走原消息管道发送，不再整体静默。
