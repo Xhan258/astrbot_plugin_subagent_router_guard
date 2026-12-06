@@ -45,7 +45,7 @@ exec docker run --rm --pull=never --network none --read-only \
     --mount "type=bind,src=$plugin_dir,dst=$target,readonly" \
     -e ASTRBOT_ROOT="$data_root" \
     -e PYTHONDONTWRITEBYTECODE=1 \
-    -e PYTHONPATH="/overlay:/AstrBot" \
+    -e PYTHONPATH="/overlay:/AstrBot:$data_root" \
     -e ASTRBOT_DISABLE_METRICS=1 \
     -e TESTING=1 \
     -w /work --entrypoint python3 "$base" \

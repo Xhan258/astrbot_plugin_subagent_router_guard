@@ -78,7 +78,7 @@ CHILD_SECONDS = 61
 CHILD_TOOL_DONE = "E2E_CHILD_TOOL_DONE"
 CHILD_RESULT = "E2E_CHILD_RESULT " + ("child-body " * 300)
 MAIN_TURN1 = "E2E_TURN1 please start the long child task"
-ACK_RE = re.compile(r"BACKGROUND_TASK_ACCEPTED\s+task_id\s*=\s*(\S+)")
+ACK_RE = re.compile(r"BACKGROUND_TASK_ACCEPTED\s+task_id\s*=\s*([0-9a-fA-F]{32,36})")
 # Bounded preview budget asserted on the completion notification.
 PREVIEW_MAX_CHARS = 1500
 # turn1 must come back well before the 61s child finishes when async.
@@ -827,8 +827,9 @@ class Pipeline429E2ETests(unittest.TestCase):
             "/sar_stop fell through to the LLM",
         )
 
-        # Group: metadata only from a shared session, and sar_task_result
-        # must be visible to the LLM without handing it the raw body.
+        # Group: the DM task is scoped to the originating adapter session and
+        # conversation, so a shared session only ever learns it is unknown —
+        # never metadata or the raw child body.
         group_status = harness.make_event(f"/sar_status {task_id}", group=True)
         harness.submit(group_status)
         replies = self._run(harness.wait_reply(group_status, 40), 50)
@@ -838,7 +839,10 @@ class Pipeline429E2ETests(unittest.TestCase):
             joined,
             "group /sar_status fell through to the LLM",
         )
-        self.assertIn(task_id, joined, "group /sar_status did not echo the id")
+        self.assertIn("未找到此任务", joined, "group /sar_status leaked task metadata")
+        self.assertNotIn(
+            task_id, joined, "group /sar_status leaked the task id"
+        )
         self.assertNotIn(
             "child-body", joined, "group /sar_status leaked the child body"
         )
