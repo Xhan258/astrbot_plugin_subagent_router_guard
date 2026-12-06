@@ -60,6 +60,8 @@ class LocalProvider(Provider):
         self.ended = {}
         self.requests = 0
         self.silent_next = False
+        self.repair_calls = 0
+        self.repair_fail_next = False
         self.stubborn_cancelled = asyncio.Event()
         self.stubborn_release = asyncio.Event()
 
@@ -89,8 +91,14 @@ class LocalProvider(Provider):
         if isinstance(prompt_text, str) and prompt_text:
             # Context.llm_generate(prompt=...) 的一次性补生成请求：
             # prompt 才是最后一条用户消息，contexts 仅是历史。
-            if "没有向用户输出任何可见内容" in prompt_text:
-                return self.answer("repaired-ack")
+            if "没有向用户输出" in prompt_text:
+                self.repair_calls += 1
+                if self.repair_fail_next:
+                    self.repair_fail_next = False
+                    return LLMResponse(role="err", completion_text="")
+                return self.answer(
+                    "repaired-ack" if "后台执行" in prompt_text else "repaired-general"
+                )
             return self.answer("unexpected request: " + prompt_text)
         current = contexts[-1].model_dump() if hasattr(contexts[-1], "model_dump") else contexts[-1]
         text = current.get("content", "")
@@ -133,11 +141,14 @@ class LocalProvider(Provider):
                     return LLMResponse(role="assistant", completion_text="")
                 return self.answer("accepted " + match[1])
             return self.answer("tool: " + text)
-        if "没有向用户输出任何可见内容" in text:
-            return self.answer("repaired-ack")
+        if text.split("\n", 1)[0].strip() in {"/plain", "plain"}:
+            # A main-agent turn that ends with no visible output and no tool call.
+            # (The framework appends a <system_reminder> block to the user text.)
+            return LLMResponse(role="assistant", completion_text="")
         if match := re.search(r"launch ([a-z]+) ([0-9.]+)", text):
             assert func_tool is not None and func_tool.get_tool("transfer_to_sar_worker")
-            self.silent_next = match[1] == "quiet"
+            self.silent_next = match[1] in {"quiet", "solo", "flaky"}
+            self.repair_fail_next = match[1] == "flaky"
             return self.call("transfer_to_sar_worker", input=f"WORK {match[1]} {match[2]}", background_task=False)
         if match := re.search(rf"read ({ID})", text):
             assert func_tool is not None and func_tool.get_tool("sar_task_result")
@@ -190,13 +201,13 @@ async def scenario(monkeypatch):
         old.star_cls.config.save_config()
     if archive.exists():
         upgraded = await install(archive)
-        assert upgraded.version == "0.3.0"
+        assert upgraded.version == "0.4.0"
         if rollback.exists():
             assert upgraded.star_cls.config["enabled"] is False
             reverted = await install(rollback)
             assert reverted.version == "0.1.4" and reverted.star_cls.config["enabled"] is False
             upgraded = await install(archive)
-            assert upgraded.version == "0.3.0" and upgraded.star_cls.config["enabled"] is False
+            assert upgraded.version == "0.4.0" and upgraded.star_cls.config["enabled"] is False
             upgraded.star_cls.config["enabled"] = True
             print("4.29.4: old → candidate → old → candidate installed; existing setting preserved")
     adapter = CapturePlatform(bot.event_queue)
@@ -390,6 +401,42 @@ async def scenario(monkeypatch):
         assert sum("子代理任务" in body for body in turn) == 1
         assert sum("repaired-ack" in body for _, body in adapter.out) == 1
         plugin.config["empty_reply_repair"] = False
+
+        # General scope (merged from astrbot_plugin_empty_reply_repair): any
+        # main-agent empty reply is repaired, with its own switch.
+        assert not plugin.config.get("general_empty_reply_repair")
+        plugin.config["general_empty_reply_repair"] = True
+        before = len(adapter.out)
+        assert "repaired-general" in await send("/plain", expected="repaired-general", timeout=8)
+        turn = [body for _, body in adapter.out[before:]]
+        assert sum("repaired-general" in body for body in turn) == 1
+
+        # Background switch off, general on: delegation silence is still
+        # covered (by the general scope) and repaired exactly once.
+        before = len(adapter.out)
+        assert "repaired-ack" in await send("/launch solo 0.2", expected="repaired-ack", timeout=8)
+        await until(lambda: any("private-result-solo" in body for _, body in adapter.out), timeout=8)
+        turn = [body for _, body in adapter.out[before:]]
+        assert sum("repaired-ack" in body for body in turn) == 1
+        assert sum("repaired-general" in body for body in turn) == 0
+        assert sum("子代理任务" in body for body in turn) == 1
+
+        # Repair failure: exactly one model request, one numbered notice,
+        # never a retry and never a second message.
+        plugin.config["empty_reply_repair"] = True
+        calls_before = main.repair_calls
+        before = len(adapter.out)
+        # flaky stays silent, so its only turn output is the numbered notice.
+        await send("/launch flaky 0.2", wait=False)
+        await until(lambda: any("编号" in body for _, body in adapter.out[before:]), timeout=8)
+        turn = [body for _, body in adapter.out[before:]]
+        assert sum("编号" in body for body in turn) == 1
+        assert main.repair_calls == calls_before + 1
+        await asyncio.sleep(0.3)
+        assert sum("编号" in body for _, body in adapter.out) == 1
+        assert main.repair_calls == calls_before + 1
+        plugin.config["empty_reply_repair"] = False
+        plugin.config["general_empty_reply_repair"] = False
 
         one = await launch("one", 30, group="group-1")
         two = await launch("two", 30, group="group-1")
