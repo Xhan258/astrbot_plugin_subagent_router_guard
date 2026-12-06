@@ -4,6 +4,20 @@
     "description": "启用工具预算",
     "default": true
   },
+  "handoff_mode": {
+    "type": "string",
+    "description": "原生子代理委派方式",
+    "hint": "后台是默认值；同步兼容模式会等待子代理结束。",
+    "default": "async",
+    "options": ["async", "sync"],
+    "labels": ["后台", "同步兼容"]
+  },
+  "background_timeout_seconds": {
+    "type": "int",
+    "description": "单个后台子代理任务超时（秒）",
+    "hint": "仅作用于新任务，范围 1–3600 秒。",
+    "default": 900
+  },
   "main_tool_budget": {
     "type": "int",
     "description": "主 Agent 每回合普通工具预算",

@@ -1,0 +1,304 @@
+"""AstrBot 4.29.4 event bus / pipeline / real runners, with offline I/O seams."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shutil
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+if os.getenv("SAR_INTEGRATION_429") != "1":
+    pytest.skip("Exact 4.29.4 runtime required (see run-429-isolated.sh)", allow_module_level=True)
+
+import astrbot
+from astrbot.core import astrbot_config, db_helper
+from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
+from astrbot.core.cron.events import CronMessageEvent
+from astrbot.core.log import LogBroker
+from astrbot.core.message.message_event_result import MessageChain
+from astrbot.core.platform.message_session import MessageSession
+from astrbot.core.platform.message_type import MessageType
+from astrbot.core.platform.platform import Platform
+from astrbot.core.platform.platform_metadata import PlatformMetadata
+from astrbot.core.provider.entities import LLMResponse, ProviderMeta, ProviderType
+from astrbot.core.provider.provider import Provider
+from astrbot.core.utils.active_event_registry import active_event_registry
+from astrbot.core.utils.astrbot_path import get_astrbot_plugin_path
+
+NAME = "astrbot_plugin_subagent_router_guard"
+ID = r"[a-f0-9]{32}"
+
+
+class CapturePlatform(Platform):
+    def __init__(self, queue):
+        super().__init__({"id": "capture"}, queue)
+        self.out = []
+
+    def meta(self):
+        return PlatformMetadata(name="aiocqhttp", description="offline test adapter", id="capture")
+
+    async def run(self):
+        pass
+
+    async def send_by_session(self, session, chain):
+        self.out.append((str(session), chain.get_plain_text()))
+
+
+class LocalProvider(Provider):
+    def __init__(self, worker=False):
+        self.worker = worker
+        name = "worker" if worker else "main"
+        super().__init__({"id": name, "type": "sar_fixture", "model": name}, {})
+        self.set_model(name)
+        self.started = {}
+        self.ended = {}
+        self.requests = 0
+
+    def meta(self):
+        return ProviderMeta(id=self.model_name, model=self.model_name, type="sar_fixture", provider_type=ProviderType.CHAT_COMPLETION)
+
+    def get_current_key(self):
+        return ""
+
+    def set_key(self, key):
+        pass
+
+    async def get_models(self):
+        return [self.model_name]
+
+    @staticmethod
+    def call(tool, **args):
+        return LLMResponse(role="assistant", tools_call_name=[tool], tools_call_args=[args], tools_call_ids=[uuid4().hex])
+
+    @staticmethod
+    def answer(text):
+        return LLMResponse(role="assistant", result_chain=MessageChain().message(text))
+
+    async def text_chat(self, *, contexts, func_tool: ToolSet | None = None, **kwargs):
+        self.requests += 1
+        current = contexts[-1].model_dump() if hasattr(contexts[-1], "model_dump") else contexts[-1]
+        text = current.get("content", "")
+        if isinstance(text, list):
+            text = "\n".join(part.get("text", "") for part in text if isinstance(part, dict))
+        elif not isinstance(text, str):
+            text = str(text)
+        if self.worker:
+            if current.get("role") == "tool" and text == "fixture tool finished":
+                return self.answer("private-result-long")
+            _, name, delay = re.search(r"WORK ([a-z]+) ([0-9.]+)", text).group().split()
+            if name == "long":
+                assert func_tool is not None and func_tool.get_tool("sar_fixture_wait") is not None
+                return self.call("sar_fixture_wait", seconds=float(delay))
+            self.started[name] = asyncio.get_running_loop().time()
+            try:
+                if name == "fail":
+                    raise RuntimeError("synthetic provider failure")
+                await asyncio.sleep(float(delay))
+                return self.answer(f"private-result-{name}")
+            finally:
+                self.ended[name] = asyncio.get_running_loop().time()
+        if current.get("role") == "tool":
+            if "private-result-control" in text and "round 0" in text:
+                return self.answer("reply round 0")
+            if match := re.search(rf"BACKGROUND_TASK_ACCEPTED task_id=({ID})", text):
+                return self.answer("accepted " + match[1])
+            return self.answer("tool: " + text)
+        if match := re.search(r"launch ([a-z]+) ([0-9.]+)", text):
+            assert func_tool is not None and func_tool.get_tool("transfer_to_sar_worker")
+            return self.call("transfer_to_sar_worker", input=f"WORK {match[1]} {match[2]}", background_task=False)
+        if match := re.search(rf"read ({ID})", text):
+            assert func_tool is not None and func_tool.get_tool("sar_task_result")
+            return self.call("sar_task_result", task_id=match[1])
+        if match := re.search(r"round ([0-9]+)", text):
+            return self.answer("reply round " + match[1])
+        return self.answer("unexpected request: " + text)
+
+
+async def until(predicate, timeout=5):
+    async with asyncio.timeout(timeout):
+        while not (value := predicate()):
+            await asyncio.sleep(0.01)
+        return value
+
+
+async def scenario(monkeypatch):
+    assert astrbot.__version__ == "4.29.4"
+    source = Path(__file__).resolve().parents[1]
+    target = Path(get_astrbot_plugin_path()) / NAME
+    archive = Path("/artifact.zip")
+    if not archive.exists():
+        shutil.copytree(source, target, ignore=shutil.ignore_patterns(".git", "tests", "__pycache__"))
+    astrbot_config["subagent_orchestrator"] = {
+        "main_enable": True,
+        "agents": [{"name": "sar_worker", "provider_id": "worker", "tools": ["sar_fixture_wait"]}],
+    }
+    astrbot_config["platform"] = []
+    astrbot_config["admins_id"] = []
+    astrbot_config["wake_prefix"] = ["/"]
+    astrbot_config["platform_settings"]["unique_session"] = False
+    astrbot_config["provider_settings"]["streaming_response"] = False
+    astrbot_config["provider_ltm_settings"]["group_message_history_enable"] = False
+    original_execute = FunctionToolExecutor.__dict__["execute"]
+    bot = AstrBotCoreLifecycle(LogBroker(), db_helper)
+    await bot.initialize()
+    if archive.exists():
+        local_upload = Path("/work/upload.zip")
+        shutil.copyfile(archive, local_upload)
+        await bot.plugin_manager.install_plugin_from_file(str(local_upload))
+        assert bot.star_context.get_registered_star(NAME).version == "0.2.0"
+    adapter = CapturePlatform(bot.event_queue)
+    bot.platform_manager.platform_insts.append(adapter)
+    main, worker = LocalProvider(), LocalProvider(worker=True)
+
+    class WaitTool(FunctionTool):
+        async def call(self, context, *, seconds):
+            worker.started["long"] = asyncio.get_running_loop().time()
+            try:
+                await asyncio.sleep(seconds)
+            finally:
+                worker.ended["long"] = asyncio.get_running_loop().time()
+            return "fixture tool finished"
+
+    bot.star_context.add_llm_tools(WaitTool(
+        name="sar_fixture_wait", description="Wait for a deterministic integration test interval",
+        parameters={"type": "object", "properties": {"seconds": {"type": "number"}}, "required": ["seconds"]},
+    ))
+
+    async def get_provider(provider_id):
+        return {"main": main, "worker": worker}.get(provider_id)
+
+    async def using_provider(provider_type=ProviderType.CHAT_COMPLETION, **kwargs):
+        return main if provider_type == ProviderType.CHAT_COMPLETION else None
+
+    monkeypatch.setattr(bot.provider_manager, "get_provider_by_id", get_provider)
+    monkeypatch.setattr(bot.provider_manager, "get_using_provider_async", using_provider)
+    monkeypatch.setattr(bot.provider_manager, "curr_provider_inst", main)
+    bot.provider_manager.provider_insts.append(main)
+
+    plugin = bot.star_context.get_registered_star(NAME).star_cls
+    dispatch = asyncio.create_task(bot.event_bus.dispatch())
+
+    async def send(text, *, sender="alice", group="", wait=True, expected=None, timeout=5):
+        message_type = MessageType.GROUP_MESSAGE if group else MessageType.FRIEND_MESSAGE
+        session = MessageSession("capture", message_type, group or sender)
+        event = CronMessageEvent(context=bot.star_context, session=session, message=text, sender_name=sender, message_type=message_type)
+        event.platform_meta = adapter.meta()
+        event.message_obj.sender.user_id = sender
+        event.message_obj.group_id = group
+        before = len(adapter.out)
+        adapter.commit_event(event)
+        if not wait:
+            return event
+
+        def output():
+            return next((body for dest, body in adapter.out[before:] if dest == str(session) and (expected is None or expected in body)), "")
+
+        return await until(output, timeout)
+
+    async def launch(name, delay, **scope):
+        reply = await send(f"/launch {name} {delay}", expected="accepted ", **scope)
+        match = re.search(ID, reply)
+        assert match is not None
+        return match[0]
+
+    try:
+        # A direct foreground timing control on the unmodified synchronous path.
+        plugin.config["handoff_mode"] = "sync"
+        blocked = await send("/launch control 0.4", wait=False)
+        await until(lambda: "control" in worker.started)
+        follow_up = await send("/round 0", wait=False)
+        await asyncio.sleep(0.10)
+        assert not any("reply round 0" in body for _, body in adapter.out)
+        await until(lambda: any("reply round 0" in body for _, body in adapter.out))
+        assert "control" in worker.ended
+        assert blocked is not follow_up
+        plugin.config["handoff_mode"] = "async"
+
+        long_id = await launch("long", 61)
+        short_id = await launch("short", 0.6)
+        await until(lambda: "long" in worker.started and "short" in worker.started)
+        for turn in range(1, 4):
+            assert await send(f"/round {turn}", expected=f"reply round {turn}") == f"reply round {turn}"
+            assert "long" not in worker.ended
+        status = await send(f"/sar_status {long_id}", expected=long_id)
+        assert "运行中" in status and "sar_fixture_wait(运行中)" in status
+        assert long_id in await send("/sar_tasks", expected=long_id)
+        await until(lambda: any(short_id in text and "private-result-short" in text for _, text in adapter.out))
+        assert "private-result-short" in await send(f"/read {short_id}", expected="tool:")
+        assert "未找到此任务" in await send(f"/read {short_id}", sender="bob", expected="tool:")
+        umo = str(MessageSession("capture", MessageType.FRIEND_MESSAGE, "alice"))
+        conv_mgr = bot.star_context.conversation_manager
+        original_conv = await conv_mgr.get_curr_conversation_id(umo)
+        assert original_conv
+        assert await conv_mgr.new_conversation(umo) != original_conv
+        assert "未找到此任务" in await send(f"/read {short_id}", expected="tool:")
+        assert "未找到可停止的任务" in await send(f"/sar_cancel {long_id}", expected="未找到")
+        assert "long" not in worker.ended
+        await conv_mgr.switch_conversation(umo, original_conv)
+
+        group_id = await launch("group", 0.2, group="group-1")
+        await until(lambda: any(group_id in text and "已完成" in text for _, text in adapter.out))
+        assert not any("private-result-group" in text for _, text in adapter.out)
+        assert "不回填结果正文" in await send(f"/read {group_id}", group="group-1", expected="tool:")
+        assert "未找到此任务" in await send(f"/sar_status {group_id}", group="group-1", sender="bob", expected="未找到")
+        assert "未找到此任务" in await send(f"/sar_status {group_id}", group="group-2", expected="未找到")
+
+        cancel_id = await launch("cancel", 30)
+        await until(lambda: "cancel" in worker.started)
+        assert "已请求停止" in await send(f"/sar_cancel {cancel_id}", expected="已请求停止")
+        await until(lambda: "cancel" in worker.ended)
+        await until(lambda: any(cancel_id in body and "已取消" in body for _, body in adapter.out))
+        assert "long" not in worker.ended
+
+        plugin.config["background_timeout_seconds"] = 1
+        timed_id = await launch("timed", 30)
+        plugin.config["background_timeout_seconds"] = 30
+        fail_id = await launch("fail", 0)
+        await until(lambda: any(timed_id in body and "已超时" in body for _, body in adapter.out))
+        await until(lambda: any(fail_id in body and "失败" in body for _, body in adapter.out), timeout=20)
+        assert not any("synthetic provider failure" in body for _, body in adapter.out)
+        assert await send("/round 4", expected="reply round 4") == "reply round 4"
+        plugin.config["background_timeout_seconds"] = 900
+
+        await until(lambda: any(long_id in body and "private-result-long" in body for _, body in adapter.out), timeout=65)
+        duration = worker.ended["long"] - worker.started["long"]
+        assert duration >= 60
+        assert "sar_fixture_wait(已完成)" in await send(f"/sar_status {long_id}", expected=long_id)
+        assert "private-result-long" in await send(f"/read {long_id}", expected="tool:")
+
+        one = await launch("one", 30, group="group-1")
+        two = await launch("two", 30, group="group-1")
+        await launch("peer", 30, group="group-1", sender="bob")
+        await until(lambda: {"one", "two", "peer"}.issubset(worker.started))
+        assert "2 个后台任务" in await send("/sar_stop", group="group-1", expected="2 个后台任务")
+        await until(lambda: {"one", "two"}.issubset(worker.ended))
+        assert "peer" not in worker.ended
+        await until(lambda: all(any(task_id in body and "已取消" in body for _, body in adapter.out) for task_id in (one, two)))
+        old_book = plugin._runtime.jobs
+        success, _ = await bot.plugin_manager.reload(NAME)
+        assert success and old_book.closed and "peer" in worker.ended
+        plugin = bot.star_context.get_registered_star(NAME).star_cls
+        assert await send("/sar_tasks", expected="没有后台") == "没有后台子代理任务。"
+        await launch("unload", 30)
+        await until(lambda: "unload" in worker.started)
+        await bot.plugin_manager.uninstall_plugin(NAME)
+        assert "unload" in worker.ended
+        assert FunctionToolExecutor.__dict__["execute"] is original_execute
+        assert not any(t.get_name().startswith("sar:") for t in asyncio.all_tasks())
+        assert not active_event_registry._background_tasks
+        assert await send("/round 5", expected="reply round 5") == "reply round 5"
+        print(f"4.29.4: child tool ran {duration:.2f}s; 3 independent foreground turns completed before it finished")
+    finally:
+        dispatch.cancel()
+        await asyncio.gather(dispatch, return_exceptions=True)
+        await bot.stop()
+
+
+def test_real_429_pipeline(monkeypatch):
+    asyncio.run(scenario(monkeypatch))

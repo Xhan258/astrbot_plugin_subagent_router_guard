@@ -31,6 +31,12 @@ class AstrBotImportSmokeTests(unittest.TestCase):
         api = self._module("astrbot.api", package=True)
         api.AstrBotConfig = dict
         api.logger = types.SimpleNamespace(info=lambda *args, **kwargs: None)
+        api_event = self._module("astrbot.api.event")
+        setattr(api_event, "AstrMessageEvent", object)
+        setattr(api_event, "filter", types.SimpleNamespace(
+            command=lambda name: lambda func: func,
+            llm_tool=lambda name: lambda func: func,
+        ))
         api_star = self._module("astrbot.api.star")
 
         class Star:
@@ -48,6 +54,7 @@ class AstrBotImportSmokeTests(unittest.TestCase):
             name = "transfer_to_worker"
 
             def __init__(self, block: bool = False) -> None:
+                self.agent = types.SimpleNamespace(name="worker")
                 self.block = block
                 self.closed = False
                 self.received_args: dict[str, object] = {}
@@ -93,8 +100,9 @@ class AstrBotImportSmokeTests(unittest.TestCase):
         mcp_types = self._module("mcp.types")
 
         class CallToolResult:
-            def __init__(self, content: object) -> None:
+            def __init__(self, content: list[TextContent], isError: bool = False) -> None:
                 self.content = content
+                self.isError = isError
 
         class TextContent:
             def __init__(self, **kwargs: object) -> None:
@@ -123,7 +131,7 @@ class AstrBotImportSmokeTests(unittest.TestCase):
 
         original_execute = FunctionToolExecutor.__dict__["execute"]
         original_handle = ToolLoopAgentRunner.__dict__["_handle_function_tools"]
-        plugin = module.SubAgentRouterGuard(object(), {})
+        plugin = module.SubAgentRouterGuard(object(), {"handoff_mode": "sync"})
         self.assertIsNot(FunctionToolExecutor.__dict__["execute"], original_execute)
 
         async def consume_one_item_per_task() -> list[str]:
@@ -171,6 +179,23 @@ class AstrBotImportSmokeTests(unittest.TestCase):
         self.assertEqual(len(stopped_event.sent), 1)
         self.assertIn("子代理任务已停止", stopped_event.sent[0])
         self.assertIn("child_tool", stopped_event.sent[0])
+
+        async def native_handoff_is_submitted_instead_of_awaited() -> None:
+            plugin.config["handoff_mode"] = "async"
+            plugin._runtime._submit_background = mock_submit
+            tool = HandoffTool(block=True)
+            iterator = FunctionToolExecutor.execute(tool, RunContext(Event()), background_task=False)
+            async with asyncio.timeout(0.5):
+                answer = await anext(iterator)
+            assert isinstance(answer, CallToolResult)
+            self.assertEqual(answer.content[0].kwargs["text"], "BACKGROUND_TASK_ACCEPTED")
+            self.assertFalse(tool.received_args)
+            await iterator.aclose()
+
+        async def mock_submit(*args, **kwargs):
+            return CallToolResult([TextContent(type="text", text="BACKGROUND_TASK_ACCEPTED")])
+
+        asyncio.run(native_handoff_is_submitted_instead_of_awaited())
         asyncio.run(plugin.terminate())
         self.assertIs(FunctionToolExecutor.__dict__["execute"], original_execute)
         self.assertIs(
