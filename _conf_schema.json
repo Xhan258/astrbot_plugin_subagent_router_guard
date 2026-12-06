@@ -4,6 +4,43 @@
     "description": "启用工具预算",
     "default": true
   },
+  "handoff_mode": {
+    "description": "原生子代理委派方式",
+    "hint": "后台是默认值；同步兼容模式会等待子代理结束。",
+    "type": "string",
+    "default": "async",
+    "options": ["async", "sync"],
+    "labels": ["后台", "同步兼容"]
+  },
+  "empty_reply_repair": {
+    "description": "转交子任务空回复补生成",
+    "hint": "默认关闭。开启后，仅当本轮已委派后台子代理任务、主代理结束却没有任何可见输出时，补生成一次确认回复（不携带工具）。补生成不把后台任务结果重新注入会话，结果仍只经完成通知或 sar_task_result 交付；正常回复与委派即时应答不会被覆盖。",
+    "type": "bool",
+    "default": false
+  },
+  "general_empty_reply_repair": {
+    "description": "通用主代理空回复补生成",
+    "hint": "默认关闭。开启后，主代理任何空回复（不限是否转交子任务）都会补生成一次最终回复，即原独立空回复修复插件的全部能力。与上方开关共用同一套补生成机制，同一空回复只会补生成一次。补生成不携带工具、失败不重试、不覆盖已有回复。",
+    "type": "bool",
+    "default": false
+  },
+  "empty_reply_repair_timeout": {
+    "description": "补生成超时（秒）",
+    "hint": "两种补生成范围共用；超过该时长仍未返回则放弃补生成，改发带编号的失败提示。范围 10–300。",
+    "type": "int",
+    "slider": {
+      "min": 10,
+      "max": 300,
+      "step": 10
+    },
+    "default": 120
+  },
+  "background_timeout_seconds": {
+    "type": "int",
+    "description": "单个后台子代理任务超时（秒）",
+    "hint": "仅作用于新任务，范围 1–3600 秒。",
+    "default": 900
+  },
   "main_tool_budget": {
     "type": "int",
     "description": "主 Agent 每回合普通工具预算",
