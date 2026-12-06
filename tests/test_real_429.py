@@ -59,6 +59,7 @@ class LocalProvider(Provider):
         self.started = {}
         self.ended = {}
         self.requests = 0
+        self.silent_next = False
         self.stubborn_cancelled = asyncio.Event()
         self.stubborn_release = asyncio.Event()
 
@@ -84,6 +85,13 @@ class LocalProvider(Provider):
 
     async def text_chat(self, *, contexts, func_tool: ToolSet | None = None, **kwargs):
         self.requests += 1
+        prompt_text = kwargs.get("prompt")
+        if isinstance(prompt_text, str) and prompt_text:
+            # Context.llm_generate(prompt=...) 的一次性补生成请求：
+            # prompt 才是最后一条用户消息，contexts 仅是历史。
+            if "没有向用户输出任何可见内容" in prompt_text:
+                return self.answer("repaired-ack")
+            return self.answer("unexpected request: " + prompt_text)
         current = contexts[-1].model_dump() if hasattr(contexts[-1], "model_dump") else contexts[-1]
         text = current.get("content", "")
         if isinstance(text, list):
@@ -108,6 +116,9 @@ class LocalProvider(Provider):
                         raise
                     self.stubborn_cancelled.set()
                     await self.stubborn_release.wait()
+                if name == "hollow":
+                    # A child agent that ends with no final answer.
+                    return LLMResponse(role="assistant", completion_text="")
                 return self.answer(f"private-result-{name}")
             finally:
                 self.ended[name] = asyncio.get_running_loop().time()
@@ -115,10 +126,18 @@ class LocalProvider(Provider):
             if "private-result-control" in text and "round 0" in text:
                 return self.answer("reply round 0")
             if match := re.search(rf"BACKGROUND_TASK_ACCEPTED task_id=({ID})", text):
+                if self.silent_next:
+                    # The empty-reply bug: the main agent ends this turn silently
+                    # right after the delegation was accepted.
+                    self.silent_next = False
+                    return LLMResponse(role="assistant", completion_text="")
                 return self.answer("accepted " + match[1])
             return self.answer("tool: " + text)
+        if "没有向用户输出任何可见内容" in text:
+            return self.answer("repaired-ack")
         if match := re.search(r"launch ([a-z]+) ([0-9.]+)", text):
             assert func_tool is not None and func_tool.get_tool("transfer_to_sar_worker")
+            self.silent_next = match[1] == "quiet"
             return self.call("transfer_to_sar_worker", input=f"WORK {match[1]} {match[2]}", background_task=False)
         if match := re.search(rf"read ({ID})", text):
             assert func_tool is not None and func_tool.get_tool("sar_task_result")
@@ -171,13 +190,13 @@ async def scenario(monkeypatch):
         old.star_cls.config.save_config()
     if archive.exists():
         upgraded = await install(archive)
-        assert upgraded.version == "0.2.0"
+        assert upgraded.version == "0.3.0"
         if rollback.exists():
             assert upgraded.star_cls.config["enabled"] is False
             reverted = await install(rollback)
             assert reverted.version == "0.1.4" and reverted.star_cls.config["enabled"] is False
             upgraded = await install(archive)
-            assert upgraded.version == "0.2.0" and upgraded.star_cls.config["enabled"] is False
+            assert upgraded.version == "0.3.0" and upgraded.star_cls.config["enabled"] is False
             upgraded.star_cls.config["enabled"] = True
             print("4.29.4: old → candidate → old → candidate installed; existing setting preserved")
     adapter = CapturePlatform(bot.event_queue)
@@ -209,6 +228,11 @@ async def scenario(monkeypatch):
     monkeypatch.setattr(bot.provider_manager, "get_using_provider_async", using_provider)
     monkeypatch.setattr(bot.provider_manager, "curr_provider_inst", main)
     bot.provider_manager.provider_insts.append(main)
+
+    async def current_provider(umo):
+        return "main"
+
+    monkeypatch.setattr(bot.star_context, "get_current_chat_provider_id", current_provider)
 
     plugin = bot.star_context.get_registered_star(NAME).star_cls
     dispatch = asyncio.create_task(bot.event_bus.dispatch())
@@ -325,6 +349,47 @@ async def scenario(monkeypatch):
         assert duration >= 60
         assert "sar_fixture_wait(已完成)" in await send(f"/sar_status {long_id}", expected=long_id)
         assert "private-result-long" in await send(f"/read {long_id}", expected="tool:")
+
+        # Empty-reply repair: default off keeps 0.2.0 silent behaviour.
+        assert not plugin.config.get("empty_reply_repair")
+        before = len(adapter.out)
+        await send("/launch mute 0.2", wait=False)
+        await until(lambda: any("private-result-mute" in body for _, body in adapter.out), timeout=8)
+        turn = [body for _, body in adapter.out[before:]]
+        assert turn and all("repaired-ack" not in body for body in turn)
+        assert len([body for body in turn if "子代理任务" in body]) == 1
+
+        # Enabled: a silent main-agent turn after delegation is repaired once.
+        plugin.config["empty_reply_repair"] = True
+        before = len(adapter.out)
+        assert "repaired-ack" in await send("/launch quiet 0.2", expected="repaired-ack", timeout=8)
+        await until(lambda: any("private-result-quiet" in body for _, body in adapter.out), timeout=8)
+        turn = [body for _, body in adapter.out[before:]]
+        assert sum("repaired-ack" in body for body in turn) == 1
+        # The completion notification is delivered exactly once, with no
+        # repair-generated message following it.
+        assert sum("子代理任务" in body for body in turn) == 1
+        await asyncio.sleep(0.3)
+        assert sum("repaired-ack" in body for _, body in adapter.out) == 1
+
+        # A normal immediate acknowledgment is valid output: never overwritten.
+        before = len(adapter.out)
+        assert "accepted " in await send("/launch ack 0.2", expected="accepted ")
+        await until(lambda: any("private-result-ack" in body for _, body in adapter.out), timeout=8)
+        turn = [body for _, body in adapter.out[before:]]
+        assert sum("repaired-ack" in body for body in turn) == 0
+        assert sum("子代理任务" in body for body in turn) == 1
+
+        # A child agent ending empty fails its job; the repair never fires for
+        # detached background events, so no extra reply accompanies the notice.
+        before = len(adapter.out)
+        assert "accepted " in await send("/launch hollow 0.2", expected="accepted ")
+        await until(lambda: any("失败" in body for _, body in adapter.out[before:]), timeout=8)
+        turn = [body for _, body in adapter.out[before:]]
+        assert sum("repaired-ack" in body for body in turn) == 0
+        assert sum("子代理任务" in body for body in turn) == 1
+        assert sum("repaired-ack" in body for _, body in adapter.out) == 1
+        plugin.config["empty_reply_repair"] = False
 
         one = await launch("one", 30, group="group-1")
         two = await launch("two", 30, group="group-1")

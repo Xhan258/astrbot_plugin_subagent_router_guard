@@ -10,6 +10,11 @@ from pathlib import Path
 
 class AstrBotImportSmokeTests(unittest.TestCase):
     def setUp(self) -> None:
+        # Another test may have imported the real plugin package already;
+        # the fake modules below must shadow it completely.
+        for key in list(sys.modules):
+            if key == "data" or key.startswith("data."):
+                del sys.modules[key]
         self._saved_modules = dict(sys.modules)
 
     def tearDown(self) -> None:
@@ -36,6 +41,7 @@ class AstrBotImportSmokeTests(unittest.TestCase):
         setattr(api_event, "filter", types.SimpleNamespace(
             command=lambda name: lambda func: func,
             llm_tool=lambda name: lambda func: func,
+            on_agent_done=lambda: lambda func: func,
             on_decorating_result=lambda: lambda func: func,
         ))
         api_star = self._module("astrbot.api.star")

@@ -5,12 +5,18 @@
     "default": true
   },
   "handoff_mode": {
-    "type": "string",
     "description": "原生子代理委派方式",
     "hint": "后台是默认值；同步兼容模式会等待子代理结束。",
+    "type": "string",
     "default": "async",
     "options": ["async", "sync"],
     "labels": ["后台", "同步兼容"]
+  },
+  "empty_reply_repair": {
+    "description": "主代理空回复补生成",
+    "hint": "默认关闭。开启后，仅当本轮已委派后台子代理任务、主代理结束却没有任何可见输出时，补生成一次确认回复（不携带工具）。补生成不把后台任务结果重新注入会话，结果仍只经完成通知或 sar_task_result 交付；正常回复与委派即时应答不会被覆盖。",
+    "type": "bool",
+    "default": false
   },
   "background_timeout_seconds": {
     "type": "int",

@@ -24,6 +24,7 @@ from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
 from mcp.types import CallToolResult, TextContent
 
 from .background import Job, JobBook, JobScope
+from .empty_reply import BG_ACCEPTED_EXTRA, BG_RUN_EXTRA, DETACHED_EVENT_EXTRA
 from .guard import BudgetLedger, GuardConfig
 
 PLATFORM_CHECK_INTERVAL = 0.25
@@ -414,6 +415,7 @@ class GuardRuntime:
         )
         event.platform_meta = copy.copy(source.platform_meta)
         event.platform = event.platform_meta
+        event.set_extra(DETACHED_EVENT_EXTRA, True)
         event.message_obj.sender.user_id = scope.sender_id
         event.message_obj.group_id = source.get_group_id()
         event.role = source.role
@@ -477,6 +479,10 @@ class GuardRuntime:
             job = self.jobs.start(scope, str(tool.agent.name), work, notify, timeout=timeout)
         except RuntimeError as exc:
             return response(str(exc), True)
+        # Mark the exact run that accepted this background job so the
+        # empty-reply repair (on_agent_done) can tell it apart from child runs.
+        source.set_extra(BG_ACCEPTED_EXTRA, True)
+        source.set_extra(BG_RUN_EXTRA, parent)
         self._track_lifecycle(job, event, platform_live, private, active_event_registry)
         return response(
             f"BACKGROUND_TASK_ACCEPTED task_id={job.id}。已在后台提交。"

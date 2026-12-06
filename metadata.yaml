@@ -1,7 +1,7 @@
 name: astrbot_plugin_subagent_router_guard
 display_name: 子代理任务分流器
 desc: 限制主 Agent 的工具预算，并将原生子代理委派转为可查询、可取消的后台任务。
-version: 0.2.0
+version: 0.3.0
 author: Xhan258
 repo: https://github.com/Xhan258/astrbot_plugin_subagent_router_guard
 astrbot_version: ">=4.29.4,<4.30.0"

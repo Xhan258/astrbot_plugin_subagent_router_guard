@@ -4,6 +4,7 @@ from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 
+from .empty_reply import EmptyReplyRepair
 from .runtime import GuardRuntime
 
 
@@ -12,10 +13,16 @@ class SubAgentRouterGuard(Star):
         super().__init__(context)
         self.config = config
         self._runtime = GuardRuntime(lambda: dict(self.config))
+        self._repair = EmptyReplyRepair(lambda: dict(self.config))
         self._runtime.install()
 
     async def terminate(self) -> None:
         await self._runtime.close()
+
+    @filter.on_agent_done()
+    async def on_agent_done(self, event: AstrMessageEvent, run_context, llm_response) -> None:
+        """主代理空回复补生成（默认关闭，见 empty_reply_repair 配置）。"""
+        await self._repair.handle(event, run_context, llm_response)
 
     @filter.on_decorating_result()
     async def on_conversation_reset(self, event: AstrMessageEvent) -> None:

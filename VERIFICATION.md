@@ -1,3 +1,25 @@
+# 验证记录
+
+## 0.3.0 空回复补生成（本节新增）
+
+**回滚基线：** `v0.2.0` 标签（`7d8253f`），验收包 `dist/astrbot_plugin_subagent_router_guard-0.2.0-preflight.zip` 另存 `.verified-20261207` 副本（sha256 前缀 `a0c61cbc79e72c62`）。回滚即恢复该标签源码与该 ZIP，无需改生产配置。
+
+**介入点分析（4.29.4 只读源码核对）：** `ToolLoopAgentRunner` 在每轮结束把 `llm_resp` 经 `MainAgentHooks.on_agent_done` → `call_event_hook(OnAgentDoneEvent, run_context, llm_response)` 派发给插件（`tool_loop_agent_runner.py:204`），随后才进入历史保存与 `respond` 阶段；`LLMResponse.completion_text` 可写回并被 `respond` 阶段按原管道发送。因此正确介入点是 `@filter.on_agent_done` 写回 `completion_text`，不需要也不允许 `event.send()`。不重复发送的约束：有可见输出不介入、每事件最多补生成一次、已发送过不介入、后台分离事件（子代理自身运行）永不触发、完成通知不经过该钩子。
+
+**实现：** 新增 `empty_reply.py`（判定纯函数 + 补生成执行），`runtime.py` 在 `_submit_background` 给事件打「本轮 run_context 身份 + 委派受理」标记、给后台子代理事件打分离标记，`main.py` 注册 `on_agent_done` 钩子，新增 `empty_reply_repair` 配置（默认关闭）。回滚仅需关闭该配置。
+
+**测试结果：**
+
+| 范围 | 结果 |
+| --- | --- |
+| `tests/test_empty_reply.py` 纯判定单测 13 项 | 通过（含即时应答算有效输出、分离事件不触发、每事件一次、失败兜底写回） |
+| 基础回归 + 管线（`tests/run-429.sh`，含 test_pipeline_429 3 项） | 26 项通过 |
+| 4.29.4 综合场景（`tests/run-429-isolated.sh`） | 1 项通过；新增断言：默认关闭时委派空回复保持静默（0.2.0 行为不变）、开启后补生成恰好一次、正常即时应答不被覆盖、后台完成通知只发一条且其后无补生成、子代理空结果只发失败通知不补生成 |
+
+**测试设施修复（基线遗留，本次暴露，不含行为变更）：** `run-429.sh` 的 `PYTHONPATH` 缺数据根导致插件 `data.plugins.*` 导入失败；`test_pipeline_429` 的 `ACK_RE` 提取 task_id 时被中文标点粘连；smoke 测试的假 `filter` 缺 `on_agent_done`、且跨测试模块污染；`test_03` 的群会话查询断言与 0.2.0 已验收的隔离语义（按适配器会话/发送者/对话 ID 隔离）不符，改为断言「未找到此任务」并验证不泄露任务 ID 与正文。
+
+**未覆盖边界：** 依赖 `on_agent_done` 在 4.29.4 的派发时序（写回先于历史保存与 respond）；补生成走 `llm_generate`，不含人格/工具等运行时注入，风格可能与主回复略有差异；第三方 Agent Runner（dashscope/deerflow 等）不走同一派发路径；`run_context` 身份匹配依赖同一轮 execute 与 on_agent_done 共享同一 `ContextWrapper`（4.29.4 实测成立）；空回复判定基于 `completion_text`/结果链，未来响应对象字段变化需复核。补生成不把后台任务结果重新注入会话，结果仍只经完成通知或 `sar_task_result` 交付。
+
 # 0.2.0 验证记录
 
 ## 接管基线
