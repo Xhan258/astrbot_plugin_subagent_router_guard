@@ -14,6 +14,7 @@ MAX_PER_OWNER = 4
 MAX_RESULTS = 128
 RESULT_TTL = 3600
 MAX_RESULT_CHARS = 12000
+SHUTDOWN_GRACE = 3.0
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,10 @@ class JobScope:
     umo: str
     sender_id: str
     conversation_id: str | None
+
+    @property
+    def owner(self) -> tuple[str, str]:
+        return self.umo, self.sender_id
 
 
 @dataclass
@@ -33,6 +38,7 @@ class Job:
     state: str = "running"
     result: str = ""
     notification: str = "pending"
+    discard: bool = False
     # Last few tools only, without arguments or result bodies.
     progress: list = field(default_factory=list)
     task: asyncio.Task[None] = field(init=False, repr=False)
@@ -69,30 +75,34 @@ class JobBook:
         job = Job(scope, agent)
 
         async def run() -> None:
+            result = ""
             try:
-                async with asyncio.timeout(timeout):
-                    job.result = (await work(job))[:MAX_RESULT_CHARS]
-                job.state = "completed"
+                async with asyncio.timeout(timeout) as deadline:
+                    result = await work(job)
+                state = "timed_out" if deadline.expired() else "completed"
             except TimeoutError:
-                job.state = "timed_out"
+                state = "timed_out"
             except asyncio.CancelledError:
-                job.state = "cancelled"
+                state = "cancelled"
             except Exception:
-                job.state = "failed"
-            finally:
-                job.finished_at = time.monotonic()
-            if self.closed:
+                state = "failed"
+            job.state = "cancelled" if job.discard or job.state == "cancelling" else state
+            if job.state == "completed":
+                job.result = result[:MAX_RESULT_CHARS]
+            job.finished_at = time.monotonic()
+            if self.closed or job.discard:
                 job.notification = "skipped"
                 return
             try:
                 async with asyncio.timeout(10):
                     await notify(job)
-                job.notification = "sent"
+                if job.notification == "pending":
+                    job.notification = "sent"
             except asyncio.CancelledError:
                 job.notification = "skipped"
                 raise
             except Exception:
-                job.notification = "failed"
+                job.notification = "skipped" if job.discard else "failed"
 
         # Do not inherit the parent event, trace, request-scoped ContextVars or
         # the tool budget/hand-off progress scope from the foreground turn.
@@ -119,21 +129,44 @@ class JobBook:
         return [j for j in reversed(self._jobs.values()) if j.scope == scope]
 
     def cancel(self, scope: JobScope, task_id: str) -> bool:
-        job = self.get(scope, task_id)
-        if job is None or job.state != "running" or job.task.done() or job.task.cancelling():
+        job = self._jobs.get(task_id)
+        if job is None or job.scope.owner != scope.owner or job.state != "running" or job.task.done():
             return False
         job.state = "cancelling"
-        job.task.cancel()
+        if not job.task.cancelling():
+            job.task.cancel()
         return True
 
     def stop(self, scope: JobScope) -> int:
-        return sum(self.cancel(scope, job.id) for job in self.list(scope))
+        return sum(self.cancel(scope, job.id) for job in self._jobs.values())
 
-    async def close(self) -> None:
+    @staticmethod
+    def abort(job: Job) -> None:
+        """Lifecycle stop: discard unfinished work and suppress its notification."""
+        if job.task.done() or job.discard:
+            return
+        job.discard = True
+        job.notification = "skipped"
+        if job.state == "running":
+            job.state = "cancelling"
+        if not job.task.cancelling():
+            job.task.cancel()
+
+    def abort_session(self, umo: str) -> None:
+        for job in self._jobs.values():
+            if job.scope.umo == umo:
+                self.abort(job)
+
+    async def close(self) -> int:
         self.closed = True
-        tasks = [job.task for job in self._jobs.values() if not job.task.done()]
-        for task in tasks:
-            if not task.cancelling():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._jobs.clear()
+        jobs = [job for job in self._jobs.values() if not job.task.done()]
+        for job in jobs:
+            self.abort(job)
+        # wait_for(gather(...)) still waits for cancellation to finish.
+        try:
+            if jobs:
+                _, pending = await asyncio.wait([job.task for job in jobs], timeout=SHUTDOWN_GRACE)
+                return len(pending)
+            return 0
+        finally:
+            self._jobs.clear()

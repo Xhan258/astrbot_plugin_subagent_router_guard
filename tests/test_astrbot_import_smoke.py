@@ -36,6 +36,7 @@ class AstrBotImportSmokeTests(unittest.TestCase):
         setattr(api_event, "filter", types.SimpleNamespace(
             command=lambda name: lambda func: func,
             llm_tool=lambda name: lambda func: func,
+            on_decorating_result=lambda: lambda func: func,
         ))
         api_star = self._module("astrbot.api.star")
 

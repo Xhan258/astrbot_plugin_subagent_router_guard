@@ -1,9 +1,83 @@
 import asyncio
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import background  # noqa: E402
 from background import JobBook, JobScope  # noqa: E402
+
+
+def test_close_returns_even_if_work_refuses_cancellation():
+    async def scenario():
+        book = JobBook()
+        entered, interrupted, release = (asyncio.Event() for _ in range(3))
+        sent = []
+
+        async def work(job):
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                interrupted.set()
+                await release.wait()
+            return "late result"
+
+        async def notify(job):
+            sent.append(job.result)
+
+        job = book.start(JobScope("a", "b", "c"), "worker", work, notify, timeout=30)
+        await entered.wait()
+        close = asyncio.create_task(book.close())
+        try:
+            await asyncio.wait_for(interrupted.wait(), 0.5)
+            done, _ = await asyncio.wait({close}, timeout=0.1)
+            assert close in done, "unloading must not wait until stubborn work returns"
+            assert not job.task.done()
+        finally:
+            release.set()
+            await asyncio.gather(close, job.task)
+        assert job.state == "cancelled" and not job.result
+        assert job.notification == "skipped" and sent == []
+
+    with patch.object(background, "SHUTDOWN_GRACE", 0.01):
+        asyncio.run(scenario())
+
+
+def test_owner_can_stop_across_conversations_without_read_access():
+    async def scenario(all_jobs):
+        book = JobBook()
+        owner = JobScope("p:GroupMessage:g", "alice", "old")
+        current = JobScope(owner.umo, "alice", "new")
+        peer = JobScope(owner.umo, "bob", "new")
+        other_group = JobScope("p:GroupMessage:other", "alice", "new")
+
+        async def work(job) -> str:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def notify(job):
+            pass
+
+        try:
+            first = book.start(owner, "worker", work, notify, timeout=30)
+            second = book.start(current, "worker", work, notify, timeout=30)
+            assert book.get(current, first.id) is None
+            assert first not in book.list(current)
+            assert not book.cancel(peer, first.id)
+            assert not book.cancel(other_group, first.id)
+            if all_jobs:
+                assert book.stop(current) == 2
+            else:
+                assert book.cancel(current, first.id)
+                assert second.state == "running"
+            await asyncio.gather(first.task, return_exceptions=True)
+            assert first.state == "cancelled"
+        finally:
+            await book.close()
+
+    for all_jobs in (False, True):
+        asyncio.run(scenario(all_jobs))
 
 
 def test_drain_cancels_notification_already_in_progress():

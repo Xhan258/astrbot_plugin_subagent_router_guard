@@ -12,6 +12,9 @@ fi
 if [[ -n "${ASTRBOT_TEST_ZIP:-}" ]]; then
     mounts+=(--mount "type=bind,src=$(realpath "$ASTRBOT_TEST_ZIP"),dst=/artifact.zip,readonly")
 fi
+if [[ -n "${ASTRBOT_ROLLBACK_TEST_ZIP:-}" ]]; then
+    mounts+=(--mount "type=bind,src=$(realpath "$ASTRBOT_ROLLBACK_TEST_ZIP"),dst=/rollback.zip,readonly")
+fi
 exec docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /work \
     --cap-drop ALL --security-opt no-new-privileges "${mounts[@]}" \
     --mount "type=bind,src=$plugin,dst=/src/$name,readonly" \

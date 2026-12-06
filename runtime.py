@@ -26,6 +26,8 @@ from mcp.types import CallToolResult, TextContent
 from .background import Job, JobBook, JobScope
 from .guard import BudgetLedger, GuardConfig
 
+PLATFORM_CHECK_INTERVAL = 0.25
+
 _SUBAGENT_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
     "subagent_router_guard_depth", default=0
 )
@@ -59,9 +61,10 @@ def detached_event_scope(event: Any):
 def _handoff_context(context: Any) -> Any:
     """Use a per-job Context of the type required by AstrAgentContext."""
     child_context = copy.copy(context)
+    run_child = child_context.tool_loop_agent
 
     async def checked_tool_loop_agent(**kwargs: Any) -> Any:
-        result = await context.tool_loop_agent(**kwargs)
+        result = await run_child(**kwargs)
         # AstrBot 4.29.4 returns role=err after retries, then native Handoff
         # wraps completion_text in a successful CallToolResult. Do not deliver
         # that text (it can contain raw provider errors) or mark it completed.
@@ -303,7 +306,8 @@ class GuardRuntime:
 
     async def close(self) -> None:
         try:
-            await self.jobs.close()
+            if pending := await self.jobs.close():
+                logger.warning("[SubAgentRouterGuard] %d tasks did not stop within the unload grace period", pending)
         finally:
             self.uninstall()
 
@@ -355,6 +359,7 @@ class GuardRuntime:
         from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
         from astrbot.core.cron.events import CronMessageEvent
         from astrbot.core.message.message_event_result import MessageChain
+        from astrbot.core.platform.platform import PlatformStatus
         from astrbot.core.utils.active_event_registry import active_event_registry
         from astrbot.core.utils.media_utils import MediaResolver
 
@@ -372,6 +377,17 @@ class GuardRuntime:
         timeout = cfg.get("background_timeout_seconds", 900)
         timeout = max(1, min(timeout, 3600)) if type(timeout) is int else 900
         session = copy.copy(source.session)
+        platform = ctx.get_platform_inst(session.platform_id)
+
+        def platform_live() -> bool:
+            return (
+                platform is not None
+                and platform.status != PlatformStatus.STOPPED
+                and ctx.get_platform_inst(session.platform_id) is platform
+            )
+
+        if not platform_live():
+            return response("未提交：来源适配器已停用。", True)
         prompt = args.get("input")
         if not isinstance(prompt, str) or not prompt.strip():
             return response("未提交：请提供非空的委派任务。", True)
@@ -382,8 +398,18 @@ class GuardRuntime:
         # A fresh event preserves only trusted routing/identity and independent
         # copies of image references. Never carry the parent result, extras,
         # raw adapter event, runner, history, or temporary-file ownership.
+        child_context = _handoff_context(ctx)
+
+        async def send_child_message(target, chain):
+            # Synthetic event.send goes through here; never route old output
+            # through a replacement adapter with the same ID.
+            if job.discard or self.jobs.closed or not platform_live():
+                return False
+            return await ctx.send_message(target, chain)
+
+        child_context.send_message = send_child_message
         event = CronMessageEvent(
-            context=ctx, session=session, message="", sender_name=source.get_sender_name(),
+            context=child_context, session=session, message="", sender_name=source.get_sender_name(),
             sender_id=source.get_self_id(), message_type=session.message_type,
         )
         event.platform_meta = copy.copy(source.platform_meta)
@@ -394,7 +420,7 @@ class GuardRuntime:
         event.plugins_name = None if source.plugins_name is None else list(source.plugins_name)
         private = event.is_private_chat() and not event.get_group_id()
         child = AgentContextWrapper(
-            context=AstrAgentContext(context=_handoff_context(ctx), event=event),
+            context=AstrAgentContext(context=child_context, event=event),
             tool_call_timeout=parent.tool_call_timeout,
         )
 
@@ -431,8 +457,14 @@ class GuardRuntime:
                     _SUBAGENT_DEPTH.reset(depth_token)
 
         async def notify(job: Job) -> None:
+            if not platform_live():
+                job.notification = "skipped"
+                return
             if scope.conversation_id != await ctx.conversation_manager.get_curr_conversation_id(scope.umo):
                 raise RuntimeError("Originating conversation is no longer selected")
+            if job.discard or not platform_live():
+                job.notification = "skipped"
+                return
             message = f"子代理任务 {job.id}：{self._state_label(job.state)}。"
             if job.state == "cancelled" and job.progress:
                 message += "\n" + HandoffProgress(job.progress).report_text()
@@ -445,15 +477,45 @@ class GuardRuntime:
             job = self.jobs.start(scope, str(tool.agent.name), work, notify, timeout=timeout)
         except RuntimeError as exc:
             return response(str(exc), True)
-        # Core reset/stop is UMO-wide. Bind it only where a UMO is personal;
-        # group users must use the owner-scoped cancel/stop commands.
-        if private:
-            active_event_registry.register_background_task(event, job.task)
+        self._track_lifecycle(job, event, platform_live, private, active_event_registry)
         return response(
             f"BACKGROUND_TASK_ACCEPTED task_id={job.id}。已在后台提交。"
             "请立即告知用户任务已受理，正常结束本轮；不要等待或轮询。"
             "结果可在后续轮次用 sar_task_result 查询。"
         )
+
+    def _track_lifecycle(
+        self, job: Job, event: Any, platform_live: Callable[[], bool], private: bool, registry: Any,
+    ) -> None:
+        # A personal session may use the core stop commands. Register a callback
+        # rather than a Task: core adapter deletion waits for registered Tasks
+        # with an unbounded gather. Shared group /stop must not see peer jobs.
+        if private:
+            registry.register(event)
+            registry.register_agent_stop_callback(event, lambda: self.jobs.abort(job))
+        registered = private
+        loop = asyncio.get_running_loop()
+        timer: asyncio.TimerHandle | None = None
+
+        def cleanup(_task=None) -> None:
+            nonlocal registered
+            if timer is not None:
+                timer.cancel()
+            if registered:
+                registry.unregister(event)
+                registered = False
+
+        def check() -> None:
+            nonlocal timer
+            if not platform_live():
+                self.jobs.abort(job)
+            if job.discard or job.task.done():
+                cleanup()
+            else:
+                timer = loop.call_later(PLATFORM_CHECK_INTERVAL, check)
+
+        timer = loop.call_later(PLATFORM_CHECK_INTERVAL, check)
+        job.task.add_done_callback(cleanup)
 
     @staticmethod
     def _state_label(state: str) -> str:

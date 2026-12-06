@@ -17,6 +17,13 @@ class SubAgentRouterGuard(Star):
     async def terminate(self) -> None:
         await self._runtime.close()
 
+    @filter.on_decorating_result()
+    async def on_conversation_reset(self, event: AstrMessageEvent) -> None:
+        # This marker is set by AstrBot after an authorized /reset or /new.
+        # Do not hook the ordinary (unprivileged) group /stop command.
+        if event.get_group_id() and event.get_extra("_clean_group_context_session"):
+            self._runtime.jobs.abort_session(event.unified_msg_origin)
+
     @filter.command("sar_tasks")
     async def sar_tasks(self, event: AstrMessageEvent):
         """列出本会话由你提交的子代理任务。"""
@@ -33,14 +40,14 @@ class SubAgentRouterGuard(Star):
 
     @filter.command("sar_cancel")
     async def sar_cancel(self, event: AstrMessageEvent, task_id: str):
-        """取消本会话中由你提交的一个子代理任务。"""
+        """取消此平台会话中由你提交的一个任务，不限当前对话。"""
         scope = await self._runtime.scope(self.context, event)
         stopped = self._runtime.jobs.cancel(scope, task_id)
         yield event.plain_result("已请求停止任务。" if stopped else "未找到可停止的任务。")
 
     @filter.command("sar_stop")
     async def sar_stop(self, event: AstrMessageEvent):
-        """一键停止本会话中由你提交的所有子代理任务。"""
+        """停止此平台会话中由你提交的所有任务，不限当前对话。"""
         scope = await self._runtime.scope(self.context, event)
         yield event.plain_result(f"已请求停止 {self._runtime.jobs.stop(scope)} 个后台任务。")
 

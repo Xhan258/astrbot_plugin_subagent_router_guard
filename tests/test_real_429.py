@@ -59,6 +59,8 @@ class LocalProvider(Provider):
         self.started = {}
         self.ended = {}
         self.requests = 0
+        self.stubborn_cancelled = asyncio.Event()
+        self.stubborn_release = asyncio.Event()
 
     def meta(self):
         return ProviderMeta(id=self.model_name, model=self.model_name, type="sar_fixture", provider_type=ProviderType.CHAT_COMPLETION)
@@ -99,7 +101,13 @@ class LocalProvider(Provider):
             try:
                 if name == "fail":
                     raise RuntimeError("synthetic provider failure")
-                await asyncio.sleep(float(delay))
+                try:
+                    await asyncio.sleep(float(delay))
+                except asyncio.CancelledError:
+                    if name != "stubborn":
+                        raise
+                    self.stubborn_cancelled.set()
+                    await self.stubborn_release.wait()
                 return self.answer(f"private-result-{name}")
             finally:
                 self.ended[name] = asyncio.get_running_loop().time()
@@ -132,6 +140,7 @@ async def scenario(monkeypatch):
     source = Path(__file__).resolve().parents[1]
     target = Path(get_astrbot_plugin_path()) / NAME
     archive = Path("/artifact.zip")
+    rollback = Path("/rollback.zip")
     if not archive.exists():
         shutil.copytree(source, target, ignore=shutil.ignore_patterns(".git", "tests", "__pycache__"))
     astrbot_config["subagent_orchestrator"] = {
@@ -139,7 +148,7 @@ async def scenario(monkeypatch):
         "agents": [{"name": "sar_worker", "provider_id": "worker", "tools": ["sar_fixture_wait"]}],
     }
     astrbot_config["platform"] = []
-    astrbot_config["admins_id"] = []
+    astrbot_config["admins_id"] = ["alice"]
     astrbot_config["wake_prefix"] = ["/"]
     astrbot_config["platform_settings"]["unique_session"] = False
     astrbot_config["provider_settings"]["streaming_response"] = False
@@ -147,13 +156,33 @@ async def scenario(monkeypatch):
     original_execute = FunctionToolExecutor.__dict__["execute"]
     bot = AstrBotCoreLifecycle(LogBroker(), db_helper)
     await bot.initialize()
+
+    async def install(package):
+        upload = Path("/work/upload.zip")
+        shutil.copyfile(package, upload)
+        await bot.plugin_manager.install_plugin_from_file(str(upload))
+        return bot.star_context.get_registered_star(NAME)
+
+    if rollback.exists():
+        assert archive.exists()
+        old = await install(rollback)
+        assert old.version == "0.1.4"
+        old.star_cls.config["enabled"] = False
+        old.star_cls.config.save_config()
     if archive.exists():
-        local_upload = Path("/work/upload.zip")
-        shutil.copyfile(archive, local_upload)
-        await bot.plugin_manager.install_plugin_from_file(str(local_upload))
-        assert bot.star_context.get_registered_star(NAME).version == "0.2.0"
+        upgraded = await install(archive)
+        assert upgraded.version == "0.2.0"
+        if rollback.exists():
+            assert upgraded.star_cls.config["enabled"] is False
+            reverted = await install(rollback)
+            assert reverted.version == "0.1.4" and reverted.star_cls.config["enabled"] is False
+            upgraded = await install(archive)
+            assert upgraded.version == "0.2.0" and upgraded.star_cls.config["enabled"] is False
+            upgraded.star_cls.config["enabled"] = True
+            print("4.29.4: old → candidate → old → candidate installed; existing setting preserved")
     adapter = CapturePlatform(bot.event_queue)
     bot.platform_manager.platform_insts.append(adapter)
+    bot.platform_manager._inst_map["capture"] = {"inst": adapter, "client_id": adapter.client_self_id}
     main, worker = LocalProvider(), LocalProvider(worker=True)
 
     class WaitTool(FunctionTool):
@@ -208,6 +237,28 @@ async def scenario(monkeypatch):
         return match[0]
 
     try:
+        # A regular member's /stop must not stop another group member's job.
+        reset_id = await launch("reset", 30, sender="bob", group="group-1")
+        await until(lambda: "reset" in worker.started)
+        await send("/stop", sender="carol", group="group-1", expected="running tasks")
+        assert "reset" not in worker.ended
+        assert "context has been cleared" in await send("/reset", group="group-1", expected="context has been cleared")
+        await until(lambda: "reset" in worker.ended)
+        assert not any(reset_id in body and "子代理任务" in body for _, body in adapter.out)
+
+        # The dashboard's disable path reloads with enable=False. Even if the
+        # same platform ID returns, its new instance must not receive old work.
+        offline_id = await launch("offline", 30, group="group-1")
+        await until(lambda: "offline" in worker.started)
+        previous = adapter
+        await bot.platform_manager.reload({"id": "capture", "enable": False})
+        assert bot.star_context.get_platform_inst("capture") is None
+        adapter = CapturePlatform(bot.event_queue)
+        bot.platform_manager.platform_insts.append(adapter)
+        bot.platform_manager._inst_map["capture"] = {"inst": adapter, "client_id": adapter.client_self_id}
+        await until(lambda: "offline" in worker.ended)
+        assert not any(offline_id in body and "子代理任务" in body for _, body in [*previous.out, *adapter.out])
+
         # A direct foreground timing control on the unmodified synchronous path.
         plugin.config["handoff_mode"] = "sync"
         blocked = await send("/launch control 0.4", wait=False)
@@ -236,9 +287,12 @@ async def scenario(monkeypatch):
         conv_mgr = bot.star_context.conversation_manager
         original_conv = await conv_mgr.get_curr_conversation_id(umo)
         assert original_conv
+        old_id = await launch("old", 30)
+        await until(lambda: "old" in worker.started)
         assert await conv_mgr.new_conversation(umo) != original_conv
         assert "未找到此任务" in await send(f"/read {short_id}", expected="tool:")
-        assert "未找到可停止的任务" in await send(f"/sar_cancel {long_id}", expected="未找到")
+        assert "已请求停止" in await send(f"/sar_cancel {old_id}", expected="已请求停止")
+        await until(lambda: "old" in worker.ended)
         assert "long" not in worker.ended
         await conv_mgr.switch_conversation(umo, original_conv)
 
@@ -287,13 +341,31 @@ async def scenario(monkeypatch):
         assert await send("/sar_tasks", expected="没有后台") == "没有后台子代理任务。"
         await launch("unload", 30)
         await until(lambda: "unload" in worker.started)
-        await bot.plugin_manager.uninstall_plugin(NAME)
+        stubborn_id = await launch("stubborn", 30)
+        stubborn = plugin._runtime.jobs._jobs[stubborn_id]
+        await until(lambda: "stubborn" in worker.started)
+        removal = asyncio.create_task(bot.plugin_manager.uninstall_plugin(NAME))
+        try:
+            await asyncio.wait_for(worker.stubborn_cancelled.wait(), timeout=2)
+            done, _ = await asyncio.wait({removal}, timeout=5)
+            assert removal in done and not stubborn.task.done()
+            removal.result()
+            assert FunctionToolExecutor.__dict__["execute"] is original_execute
+            assert await send("/round 5", expected="reply round 5") == "reply round 5"
+        finally:
+            worker.stubborn_release.set()
+            await removal
+            await stubborn.task
         assert "unload" in worker.ended
-        assert FunctionToolExecutor.__dict__["execute"] is original_execute
+        assert stubborn.state == "cancelled" and not stubborn.result
+        assert not any(stubborn_id in body and "子代理任务" in body for _, body in adapter.out)
         assert not any(t.get_name().startswith("sar:") for t in asyncio.all_tasks())
         assert not active_event_registry._background_tasks
-        assert await send("/round 5", expected="reply round 5") == "reply round 5"
+        # The reply can reach the adapter before the foreground runner exits.
+        # Check the detached callbacks, not the in-flight /round 5 callback.
+        assert not any(not event.message_str for event in active_event_registry._agent_stop_callbacks)
         print(f"4.29.4: child tool ran {duration:.2f}s; 3 independent foreground turns completed before it finished")
+        print("4.29.4: reset, adapter replacement, cross-conversation cancel and bounded uninstall checks passed")
     finally:
         dispatch.cancel()
         await asyncio.gather(dispatch, return_exceptions=True)
