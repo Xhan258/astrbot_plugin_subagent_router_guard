@@ -9,7 +9,7 @@
 #   credentials) mounted read-only at /overlay,
 # - no network (--network none), read-only rootfs, tmpfs for /tmp and /work,
 #   capabilities dropped, plugin mounted read-only into a fresh data root,
-# - no production mounts: production data (/srv/docker/astrbot/data) is never
+# - no production mounts: production data is never
 #   referenced here.
 #
 # Usage: bash tests/run-429.sh [extra pytest args]
@@ -17,8 +17,8 @@ set -euo pipefail
 
 plugin_dir=$(cd "$(dirname "$0")/.." && pwd)
 base=sha256:e0b0e73f6422ad944b1541416c3a8a4dc31cc555973d5016ae0e39739c309764
-src=${ASTRBOT_429_SRC:-/srv/workspace/scratch/astrbot-429-router.OlSbgE/astrbot}
-overlay=${ASTRBOT_429_OVERLAY:-/srv/workspace/scratch/astrbot-429-router.OlSbgE/site-overlay}
+src=${ASTRBOT_429_SRC:?Set ASTRBOT_429_SRC to the isolated 4.29.4 source snapshot directory}
+overlay=${ASTRBOT_429_OVERLAY:?Set ASTRBOT_429_OVERLAY to the dependency overlay directory}
 
 if [[ ! -f "$src/__init__.py" ]]; then
     printf '4.29.4 source snapshot not found: %s\n' "$src" >&2
